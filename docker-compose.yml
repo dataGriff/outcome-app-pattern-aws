@@ -1,0 +1,11 @@
+services:
+  localstack:
+    image: localstack/localstack:latest
+    container_name: outcome-app-localstack
+    ports:
+      - "4566:4566"
+    environment:
+      - SERVICES=dynamodb,dynamodbstreams,sns,sqs,s3,events
+      - EAGER_SERVICE_LOADING=1
+    volumes:
+      - "./volume:/var/lib/localstack"

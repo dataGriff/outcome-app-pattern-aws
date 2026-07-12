@@ -1,0 +1,14 @@
+node_modules/
+dist/
+coverage/
+cdk.out/
+.env
+.env.*
+*.log
+.DS_Store
+.expo/
+.task/
+.schemathesis/
+.hypothesis/
+cdk-outputs.json
+volume/

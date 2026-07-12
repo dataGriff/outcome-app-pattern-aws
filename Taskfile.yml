@@ -1,0 +1,115 @@
+version: '3'
+tasks:
+  up:
+    desc: Run the whole stack locally — LocalStack + one Node process per service, on its own port
+    cmds:
+      - task: localstack:up
+      - npx tsx local/bootstrap.ts
+      # Four separate dev processes so each channel has its own port (domain 8787,
+      # data-products 8788, web 8789, agent 8790), plus the relay and queue runners
+      # that stand in for the DynamoDB Streams and SQS event source mappings.
+      - |
+        trap 'kill 0' EXIT
+        npx tsx watch domain/api/src/server.ts &
+        npx tsx watch platform/data-products/src/server.ts &
+        npx tsx watch experiences/web/src/server.ts &
+        npx tsx watch experiences/agent/src/server.ts &
+        npx tsx local/relay-runner.ts &
+        npx tsx local/queue-runner.ts &
+        wait
+
+  localstack:up:
+    desc: Start LocalStack and wait until it is healthy
+    cmds:
+      - docker compose up -d localstack
+      - |
+        for i in $(seq 1 60); do
+          curl -sf http://localhost:4566/_localstack/health > /dev/null && exit 0
+          sleep 1
+        done
+        echo "LocalStack did not become healthy" && exit 1
+
+  run:mobile:
+    desc: Run the Expo mobile experience against the local domain service
+    dir: experiences/mobile
+    cmds:
+      - npx expo start
+
+  post:api:
+    desc: Create a todo via POST /todos (acts as the dev identity locally)
+    cmds:
+      - 'curl -X POST http://localhost:8787/todos -H "content-type: application/json" -d ''{"title":"try the local stack"}'''
+
+  typecheck:
+    desc: Typecheck every service + the mobile app against the generated contract types
+    cmds:
+      - npx tsc -p shared/auth-jwt
+      - npx tsc -p domain/api
+      - npx tsc -p platform/data-products
+      - npx tsc -p platform/infra
+      - npx tsc -p experiences/web
+      - npx tsc -p experiences/agent
+      - npx tsc -p experiences/mobile
+
+  ci:
+    desc: Lint all three contracts + typecheck, unit, integration and conformance tests
+    cmds:
+      - task: lint:all
+      - task: gen:check
+      - task: typecheck
+      - task: test:shared
+      - task: test:unit
+      - task: test:integration
+      - task: test:products
+      - task: test:agent
+      - task: test:conformance
+
+  gen:check:
+    desc: Fail if the generated types are stale against the committed contract
+    cmds:
+      - task: gen:types
+      - git diff --exit-code domain/api/types experiences/mobile/src/api
+
+  gen:types:
+    desc: Generate server handler types and the mobile client from the committed OpenAPI contract (one spec, two consumers)
+    sources:
+      - domain/contracts/api/todo-service.openapi.yaml
+    cmds:
+      - mkdir -p domain/api/types experiences/mobile/src/api
+      - npx openapi-typescript domain/contracts/api/todo-service.openapi.yaml -o domain/api/types/api.d.ts
+      - npx openapi-typescript domain/contracts/api/todo-service.openapi.yaml -o experiences/mobile/src/api/schema.ts
+
+  lint:openapi:
+    desc: Validate the OpenAPI contract (source of truth for the HTTP API)
+    sources:
+      - domain/contracts/api/todo-service.openapi.yaml
+    cmds:
+      - python3 -m pip install 'openapi-spec-validator' && openapi-spec-validator domain/contracts/api/todo-service.openapi.yaml
+
+  lint:asyncapi:
+    desc: Lint the AsyncAPI contract (requires asyncapi CLI)
+    sources:
+      - domain/contracts/api/todo-service.asyncapi.yaml
+    cmds:
+      - npx -y @asyncapi/cli@latest validate domain/contracts/api/todo-service.asyncapi.yaml
+
+  lint:datacontract:
+    desc: Lint the data-product contracts (requires datacontract CLI)
+    sources:
+      - domain/contracts/data/todo-operational.contract.yaml
+      - domain/contracts/data/todo-performance.contract.yaml
+    cmds:
+      - python3 -m pip install 'datacontract-cli'
+      - datacontract lint domain/contracts/data/todo-operational.contract.yaml
+      - datacontract lint domain/contracts/data/todo-performance.contract.yaml
+
+  lint:all:
+    desc: Lint the OpenAPI, AsyncAPI and data contracts
+    deps: [lint:openapi, lint:asyncapi, lint:datacontract]
+
+  datacontract:test:
+    desc: "Real datacontract test against the deployed S3 bucket (post-deploy). Needs DATACONTRACT_S3_* env."
+    cmds:
+      - python3 -m pip install --quiet 'datacontract-cli[s3]' 'ibis-framework[duckdb]' duckdb
+      - datacontract test domain/contracts/data/todo-operational.contract.yaml
+      - datacontract test domain/contracts/data/todo-performance.contract.yaml
