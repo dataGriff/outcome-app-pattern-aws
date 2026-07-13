@@ -68,7 +68,7 @@ tasks:
     desc: Fail if the generated types are stale against the committed contract
     cmds:
       - task: gen:types
-      - git diff --exit-code domain/api/types experiences/mobile/src/api
+      - git diff --exit-code domain/api/types experiences/mobile/src/api domain/api/src/contract.ts
 
   gen:types:
     desc: Generate server handler types and the mobile client from the committed OpenAPI contract (one spec, two consumers)
@@ -78,6 +78,7 @@ tasks:
       - mkdir -p domain/api/types experiences/mobile/src/api
       - npx openapi-typescript domain/contracts/api/todo-service.openapi.yaml -o domain/api/types/api.d.ts
       - npx openapi-typescript domain/contracts/api/todo-service.openapi.yaml -o experiences/mobile/src/api/schema.ts
+      - npx tsx local/gen-contract.ts
 
   lint:openapi:
     desc: Validate the OpenAPI contract (source of truth for the HTTP API)
