@@ -10,9 +10,10 @@ const env = {
   region: process.env.CDK_DEFAULT_REGION ?? "eu-west-2",
 };
 
-// `-c auth=off` deploys without Cognito: the services fall back to the dev
-// identity, same as local dev.
-const auth = app.node.tryGetContext("auth") !== "off" ? new AuthStack(app, "TodoAuth", { env }) : undefined;
+// The demo deploys open (dev identity), like the source pattern's
+// unprovisioned Access: `-c auth=on` provisions Cognito and enforces bearers
+// everywhere. See docs/security.
+const auth = app.node.tryGetContext("auth") === "on" ? new AuthStack(app, "TodoAuth", { env }) : undefined;
 
 const domain = new DomainStack(app, "TodoDomain", { env, auth: auth?.authConfig });
 

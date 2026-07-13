@@ -1,0 +1,195 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          cache: npm
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: arduino/setup-task@v2
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install dependencies
+        run: npm ci
+      # The one task agents, developers and CI all run: contract lints →
+      # generated-modules staleness → typecheck (5 services + mobile) → cdk
+      # synth → unit → integration → data-product + agent suites →
+      # Schemathesis vs the Node server. LocalStack backs the hermetic suites;
+      # the runner's Docker starts it via the localstack:up dependency.
+      - name: task ci
+        run: task ci
+
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          cache: npm
+      - uses: arduino/setup-task@v2
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: eu-west-2
+      - name: Install dependencies
+        run: npm ci
+      # cdk deploy --all: domain → platform → experiences (the CDK app orders
+      # them by reference). Assumes the account was bootstrapped once
+      # (`cdk bootstrap`); see docs/deployment.
+      - name: task deploy
+        run: task deploy
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cdk-outputs
+          path: cdk-outputs.json
+
+  verify:
+    needs: deploy
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: arduino/setup-task@v2
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: cdk-outputs
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: eu-west-2
+      # Cognito is unprovisioned in the demo deploy (auth defaults off), so
+      # these calls act as the fixed dev fallback identity — exercising the
+      # same per-user paths production takes. Once `-c auth=on` is enforced
+      # this job needs a real Cognito user's ID token; see docs/productionising.
+      - name: Smoke the deployed channels
+        run: |
+          set -euo pipefail
+          DOMAIN=$(python3 -c "import json;print(json.load(open('cdk-outputs.json'))['TodoDomain']['DomainApiUrl'].rstrip('/'))")
+          PRODUCTS=$(python3 -c "import json;print(json.load(open('cdk-outputs.json'))['TodoPlatform']['DataProductsUrl'].rstrip('/'))")
+          JSON="content-type: application/json"
+          TEST_HDR="x-test: true"
+
+          echo "::group::create three todos (201s, contract shape)"
+          for n in 1 2 3; do
+            { curl -fsS -X POST "$DOMAIN/todos" -H "$JSON" -H "$TEST_HDR" -d "{\"title\":\"smoke $n\"}"; echo; } | tee -a /tmp/gen.txt
+          done
+          python3 - <<'EOF'
+          import json
+          rows = [json.loads(l) for l in open('/tmp/gen.txt')]
+          assert len(rows) == 3
+          for r in rows:
+              assert r['completed'] is False and r['completed_at'] is None, r
+          EOF
+          echo "::endgroup::"
+
+          echo "::group::list reflects the created todos; PATCH completes one"
+          curl -fsS "$DOMAIN/todos" > /tmp/list.json
+          TODO_ID=$(python3 -c "import json;d=json.load(open('/tmp/list.json'));assert len(d)>=3;print(d[0]['id'])")
+          curl -fsS -X PATCH "$DOMAIN/todos/$TODO_ID" -H "$JSON" -H "$TEST_HDR" -d '{"completed":true}' \
+            | python3 -c "import sys,json;d=json.load(sys.stdin);assert d['completed'] and d['completed_at'],d;print('completed_at',d['completed_at'])"
+          echo "::endgroup::"
+
+          echo "::group::SSE bridge is live (bounded read)"
+          # Dump the response headers to a file (not stdout) so the grep can find
+          # them; the body streams until -m bounds it, which is expected. The
+          # stream is the dev user's — the same identity the writes above used.
+          curl -fsS -N -m 8 "$DOMAIN/events/stream" -D /tmp/sse-headers.txt -o /dev/null || true
+          grep -qi 'content-type: text/event-stream' /tmp/sse-headers.txt
+          echo "::endgroup::"
+
+          echo "::group::no duplicate SSE broadcasts under concurrent writes"
+          # Two near-simultaneous writes (a double-click) must each reach the
+          # stream exactly once. The relay publishes-before-marking, and the
+          # backstop sweep re-reads the unpublished GSI — an unserialised
+          # overlap between the stream batch and the sweep would re-broadcast
+          # the same row as a byte-identical data: line. This gate needs real
+          # stream/queue latency, so it lives here, not in the hermetic suite.
+          # See domain/api/src/relay.ts.
+          curl -fsS -N -m 10 "$DOMAIN/events/stream" -o /tmp/sse-body.txt &
+          sse_pid=$!
+          sleep 2
+          curl -fsS -X POST "$DOMAIN/todos" -H "$JSON" -H "$TEST_HDR" -d '{"title":"race a"}' >/dev/null &
+          ( sleep 0.03; curl -fsS -X POST "$DOMAIN/todos" -H "$JSON" -H "$TEST_HDR" -d '{"title":"race b"}' >/dev/null ) &
+          wait %2 %3
+          sleep 4
+          kill "$sse_pid" 2>/dev/null || true
+          wait "$sse_pid" 2>/dev/null || true
+          dupes=$(grep '^data:' /tmp/sse-body.txt | sort | uniq -d || true)
+          if [ -n "$dupes" ]; then echo "duplicate frames:"; echo "$dupes"; exit 1; fi
+          echo "no duplicate frames"
+          echo "::endgroup::"
+
+          echo "::group::operational product received the events — and is title-free"
+          for i in $(seq 1 30); do
+            curl -fsS "$PRODUCTS/products/todo-operational" > /tmp/operational.json
+            count=$(python3 -c "import json;print(len(json.load(open('/tmp/operational.json'))))")
+            echo "t=${i} operational rows=$count"
+            [ "$count" -gt 0 ] && break
+            sleep 2
+          done
+          [ "$count" -gt 0 ]
+          # The PII gate: the transported todo title must never land in the
+          # 10-year-retention analytical layer — asserted over EVERY row
+          # (bronze is immutable, so rows from older schema versions are always
+          # present). The exact-schema and origin asserts apply to this run's
+          # smoke rows only: this job declared x-test and calls the API
+          # directly, so its rows must read is_test=true, channel=api.
+          python3 - <<'EOF'
+          import json
+          rows = json.load(open('/tmp/operational.json'))
+          for r in rows:
+              assert 'title' not in r, f'title leaked into the operational product: {r}'
+          smoke = [r for r in rows if r.get('is_test')]
+          assert smoke, 'no smoke rows marked is_test — the X-Test header was lost'
+          for r in smoke:
+              assert set(r) == {'event_type', 'todo_id', 'user_id', 'timestamp', 'channel', 'is_test'}, r
+              assert r['channel'] == 'api', r
+          print(f'{len(rows)} rows title-free; {len(smoke)} smoke rows marked test/api')
+          EOF
+          echo "::endgroup::"
+
+          echo "::group::summariser writes the performance product (Parquet)"
+          curl -fsS -X POST "$PRODUCTS/run/summarise" | grep -qE '"rows":[1-9]'
+          curl -fsS "$PRODUCTS/products/todo-performance" | python3 -c "import sys,json;d=json.load(sys.stdin);assert d,'empty';print('performance rows',len(d))"
+          echo "::endgroup::"
+      # The real contract test: datacontract-cli reads both products straight
+      # from S3 (endpoint is in each contract) and checks schema + types.
+      # Complements the hermetic structural test in `task ci`. The OIDC role's
+      # session credentials are mapped to the env names datacontract-cli reads.
+      - name: datacontract test against S3
+        run: |
+          export DATACONTRACT_S3_ACCESS_KEY_ID="$AWS_ACCESS_KEY_ID"
+          export DATACONTRACT_S3_SECRET_ACCESS_KEY="$AWS_SECRET_ACCESS_KEY"
+          export DATACONTRACT_S3_SESSION_TOKEN="$AWS_SESSION_TOKEN"
+          export DATACONTRACT_S3_REGION=eu-west-2
+          task datacontract:test
