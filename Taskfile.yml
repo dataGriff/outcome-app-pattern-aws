@@ -146,6 +146,8 @@ tasks:
     desc: Generate server handler types and the mobile client from the committed OpenAPI contract (one spec, two consumers)
     sources:
       - domain/contracts/api/todo-service.openapi.yaml
+      - platform/data-products/viz/index.html
+      - experiences/web/public/index.html
     cmds:
       - mkdir -p domain/api/types experiences/mobile/src/api
       - npx openapi-typescript domain/contracts/api/todo-service.openapi.yaml -o domain/api/types/api.d.ts
