@@ -1,0 +1,339 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Outcome App — Web experience</title>
+    <style>
+      body{font-family:system-ui,Segoe UI,Roboto,Helvetica,Arial;margin:2rem;max-width:40rem}
+      button{font-size:1rem;padding:.5rem 1rem}
+      form{display:flex;gap:.5rem;margin:1rem 0}
+      input[type=text]{flex:1;font-size:1rem;padding:.5rem .75rem;border:1px solid #ccc;border-radius:.4rem}
+      ul{list-style:none;padding:0}
+      li{display:flex;align-items:center;gap:.6rem;padding:.5rem .6rem;border-radius:.4rem;margin:.25rem 0;background:#f4f4f4}
+      li span.title{flex:1}
+      li.done span.title{text-decoration:line-through;color:#888}
+      li button{font-size:.85rem;padding:.2rem .5rem;background:none;border:none;color:#e5484d;cursor:pointer}
+      .muted{color:#888}
+      .notice{color:#b54708;background:#fff7e0;border-radius:.4rem;padding:.4rem .8rem;margin:.5rem 0;display:none}
+      #signin{display:none;margin:1rem 0}
+      #session{display:none;font-size:.9rem;margin:.5rem 0}
+      #session button{font-size:.85rem;padding:.2rem .6rem;margin-left:.5rem}
+      #app{display:none}
+    </style>
+  </head>
+  <body>
+    <h1>Web experience</h1>
+    <p>The <strong>web</strong> channel consumes the one todo API. Your todos are
+      yours alone — every call is scoped to your identity, and the live feed is a
+      per-user SSE stream of your own <code>todo.*</code> events. The mobile and
+      agent experiences use these same endpoints.</p>
+
+    <!-- Shown only when Cognito is provisioned (/config says enabled) and there
+         is no session yet: the browser runs the Hosted UI OAuth + PKCE flow
+         itself — there is no edge to inject identity on AWS. -->
+    <button id="signin">Sign in</button>
+    <div id="session"><span id="who" class="muted"></span><button id="signout">Sign out</button></div>
+
+    <div id="app">
+      <form id="add-form">
+        <input id="title" type="text" placeholder="What needs doing?" maxlength="256" autocomplete="off">
+        <button id="add" type="submit">Add</button>
+      </form>
+
+      <!-- Cloudflare Turnstile: keeps casual bots off this public UI (siteverify
+           works from any platform). The sitekey below is the always-pass TEST
+           key — replace it with your real widget sitekey (and set the web
+           service's TURNSTILE_SECRET) to activate. See docs/deployment.
+           Verification is enforced by the web proxy. -->
+      <div class="cf-turnstile" data-sitekey="1x00000000000000000000AA"></div>
+      <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+
+      <div id="notice" class="notice"></div>
+
+      <h2>Your todos <span id="conn" class="muted">(connecting…)</span></h2>
+      <ul id="list"></ul>
+    </div>
+
+    <script>
+      const form = document.getElementById('add-form');
+      const titleInput = document.getElementById('title');
+      const addBtn = document.getElementById('add');
+      const list = document.getElementById('list');
+      const conn = document.getElementById('conn');
+      const noticeEl = document.getElementById('notice');
+      const signinBtn = document.getElementById('signin');
+      const sessionEl = document.getElementById('session');
+      const whoEl = document.getElementById('who');
+      const appEl = document.getElementById('app');
+
+      let todos = [];
+      let idToken = null;
+
+      function notice(text) {
+        noticeEl.textContent = text || '';
+        noticeEl.style.display = text ? 'block' : 'none';
+      }
+
+      function render() {
+        list.replaceChildren(...todos.map((t) => {
+          const li = document.createElement('li');
+          if (t.completed) li.className = 'done';
+          const check = document.createElement('input');
+          check.type = 'checkbox';
+          check.checked = t.completed;
+          check.addEventListener('change', () => toggle(t));
+          const span = document.createElement('span');
+          span.className = 'title';
+          span.textContent = t.title;
+          const del = document.createElement('button');
+          del.textContent = '✕';
+          del.title = 'Delete';
+          del.addEventListener('click', () => remove(t));
+          li.append(check, span, del);
+          return li;
+        }));
+      }
+
+      function upsert(todo) {
+        const i = todos.findIndex((t) => t.id === todo.id);
+        if (i === -1) todos.unshift(todo); else todos[i] = todo;
+        render();
+      }
+
+      function drop(id) {
+        todos = todos.filter((t) => t.id !== id);
+        render();
+      }
+
+      function rateLimited(r) {
+        if (r.status !== 429) return false;
+        const retry = r.headers.get('Retry-After') || '60';
+        notice(`Rate limited — try again in ${retry}s`);
+        return true;
+      }
+
+      // All calls go through the same-origin proxy (no CORS). Unlike the source
+      // pattern's edge-injected identity, the bearer is attached here — and a
+      // 401 means the ID token expired (Cognito caps them at 1h): drop the
+      // session and reload back to the sign-in screen.
+      function authHeaders(extra) {
+        return { ...(idToken ? { authorization: `Bearer ${idToken}` } : {}), ...(extra || {}) };
+      }
+
+      async function api(path, opts) {
+        const r = await fetch(path, { ...(opts || {}), headers: authHeaders(opts && opts.headers) });
+        if (r.status === 401 && idToken) {
+          sessionStorage.removeItem('id_token');
+          location.replace('/');
+          throw new Error('unauthorized');
+        }
+        return r;
+      }
+
+      // --- Cognito Hosted UI OAuth + PKCE, driven by GET /config -------------
+
+      function b64url(bytes) {
+        return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      }
+
+      async function signIn(cfg) {
+        const verifier = b64url(crypto.getRandomValues(new Uint8Array(32)));
+        const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
+        sessionStorage.setItem('pkce_verifier', verifier);
+        const q = new URLSearchParams({
+          client_id: cfg.clientId,
+          response_type: 'code',
+          scope: 'openid email',
+          redirect_uri: location.origin + '/',
+          code_challenge: b64url(new Uint8Array(digest)),
+          code_challenge_method: 'S256',
+        });
+        location.assign(`https://${cfg.cognitoDomain}/oauth2/authorize?${q}`);
+      }
+
+      async function exchangeCode(cfg, code) {
+        const r = await fetch(`https://${cfg.cognitoDomain}/oauth2/token`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            grant_type: 'authorization_code',
+            client_id: cfg.clientId,
+            code,
+            redirect_uri: location.origin + '/',
+            code_verifier: sessionStorage.getItem('pkce_verifier') || '',
+          }),
+        });
+        sessionStorage.removeItem('pkce_verifier');
+        if (!r.ok) return null;
+        return (await r.json()).id_token || null;
+      }
+
+      function signOut(cfg) {
+        sessionStorage.removeItem('id_token');
+        const q = new URLSearchParams({ client_id: cfg.clientId, logout_uri: location.origin + '/' });
+        location.assign(`https://${cfg.cognitoDomain}/logout?${q}`);
+      }
+
+      function claims(token) {
+        try { return JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))); }
+        catch { return {}; }
+      }
+
+      // --- Live feed: fetch-based SSE reader ---------------------------------
+      // EventSource cannot send an Authorization header, so the stream is read
+      // off a plain fetch instead. Frames are {type, data} snapshots — applying
+      // them is an upsert/remove keyed by id, idempotent against the optimistic
+      // local updates above (e.g. from another tab or the mobile app mutating
+      // the same account). The API ends the stream before Lambda's ceiling
+      // (~13.5 min); the loop reconnects and the cursor restarts at "now".
+      function onEvent(frame) {
+        const { type, data } = frame;
+        if (type === 'todo.deleted') { drop(data.todo_id); return; }
+        const existing = todos.find((t) => t.id === data.todo_id);
+        upsert({
+          id: data.todo_id,
+          title: data.title,
+          completed: data.completed,
+          created_at: existing ? existing.created_at : data.timestamp,
+          completed_at: data.completed ? (existing && existing.completed_at) || data.timestamp : null,
+        });
+      }
+
+      async function subscribe() {
+        for (;;) {
+          try {
+            const r = await api('/api/events/stream', { headers: { accept: 'text/event-stream' } });
+            if (!r.ok || !r.body) throw new Error('stream unavailable');
+            conn.textContent = '(live)';
+            const reader = r.body.getReader();
+            const decoder = new TextDecoder();
+            let buf = '';
+            for (;;) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              buf += decoder.decode(value, { stream: true });
+              let end;
+              while ((end = buf.indexOf('\n\n')) !== -1) {
+                const frame = buf.slice(0, end);
+                buf = buf.slice(end + 2);
+                const data = frame.split('\n')
+                  .filter((l) => l.startsWith('data:'))
+                  .map((l) => l.slice(5).trim())
+                  .join('\n');
+                if (data) onEvent(JSON.parse(data));
+              }
+            }
+          } catch (e) {
+            if (e.message === 'unauthorized') return;
+          }
+          conn.textContent = '(reconnecting…)';
+          await new Promise((res) => setTimeout(res, 2000));
+        }
+      }
+
+      // --- Boot ---------------------------------------------------------------
+
+      async function start() {
+        appEl.style.display = 'block';
+
+        api('/api/todos')
+          .then((r) => r.json())
+          .then((data) => { todos = data; render(); })
+          .catch(() => notice('Could not load todos'));
+
+        // Guard against double-submits: one submit, one todo.
+        let pending = false;
+        form.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const title = titleInput.value.trim();
+          if (pending || !title) return;
+          pending = true;
+          addBtn.disabled = true;
+          try {
+            // Turnstile token (empty when the widget hasn't loaded / isn't configured);
+            // the proxy only enforces it when TURNSTILE_SECRET is set.
+            const token = window.turnstile ? window.turnstile.getResponse() : '';
+            const r = await api('/api/todos', {
+              method: 'POST',
+              headers: {
+                'content-type': 'application/json',
+                ...(token ? { 'cf-turnstile-response': token } : {}),
+              },
+              body: JSON.stringify({ title }),
+            });
+            window.turnstile && window.turnstile.reset(); // tokens are single-use
+            if (r.status === 403) { notice('Bot check failed — please retry'); return; }
+            if (rateLimited(r)) return;
+            if (!r.ok) throw new Error('network');
+            upsert(await r.json());
+            titleInput.value = '';
+            notice('');
+          } catch (e) {
+            notice('Error adding todo — please try again');
+          } finally {
+            pending = false;
+            addBtn.disabled = false;
+          }
+        });
+
+        subscribe();
+      }
+
+      async function toggle(todo) {
+        try {
+          const r = await api(`/api/todos/${todo.id}`, {
+            method: 'PATCH',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ completed: !todo.completed }),
+          });
+          if (rateLimited(r)) { render(); return; }
+          if (!r.ok) throw new Error('network');
+          upsert(await r.json());
+        } catch (e) {
+          notice('Error updating todo — please try again');
+          render();
+        }
+      }
+
+      async function remove(todo) {
+        try {
+          const r = await api(`/api/todos/${todo.id}`, { method: 'DELETE' });
+          if (rateLimited(r)) return;
+          if (r.status === 204 || r.status === 404) drop(todo.id);
+        } catch (e) {
+          notice('Error deleting todo — please try again');
+        }
+      }
+
+      (async () => {
+        const cfg = await (await fetch('/config')).json();
+
+        if (!cfg.enabled) {
+          // Cognito unprovisioned — every request acts as the dev identity.
+          start();
+          return;
+        }
+
+        const params = new URLSearchParams(location.search);
+        if (params.has('code')) {
+          const token = await exchangeCode(cfg, params.get('code'));
+          if (token) sessionStorage.setItem('id_token', token);
+          history.replaceState(null, '', '/');
+        }
+
+        idToken = sessionStorage.getItem('id_token');
+        if (!idToken) {
+          signinBtn.style.display = 'inline-block';
+          signinBtn.addEventListener('click', () => signIn(cfg));
+          return;
+        }
+
+        whoEl.textContent = claims(idToken).email || 'signed in';
+        sessionEl.style.display = 'block';
+        document.getElementById('signout').addEventListener('click', () => signOut(cfg));
+        start();
+      })();
+    </script>
+  </body>
+</html>

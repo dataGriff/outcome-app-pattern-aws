@@ -15,3 +15,9 @@ writeFileSync(
   "platform/data-products/src/viz.ts",
   `// Generated from platform/data-products/viz/index.html by \`task gen:types\` — do not edit.\nexport const vizHtml = ${JSON.stringify(viz)};\n`,
 );
+
+const page = readFileSync("experiences/web/public/index.html", "utf8");
+writeFileSync(
+  "experiences/web/src/page.ts",
+  `// Generated from experiences/web/public/index.html by \`task gen:types\` — do not edit.\nexport const indexHtml = ${JSON.stringify(page)};\n`,
+);
