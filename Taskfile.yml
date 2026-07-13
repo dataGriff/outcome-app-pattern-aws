@@ -68,7 +68,7 @@ tasks:
     desc: Fail if the generated types are stale against the committed contract
     cmds:
       - task: gen:types
-      - git diff --exit-code domain/api/types experiences/mobile/src/api domain/api/src/contract.ts
+      - git diff --exit-code domain/api/types experiences/mobile/src/api domain/api/src/contract.ts platform/data-products/src/viz.ts
 
   gen:types:
     desc: Generate server handler types and the mobile client from the committed OpenAPI contract (one spec, two consumers)

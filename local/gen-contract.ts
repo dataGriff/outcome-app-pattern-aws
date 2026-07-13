@@ -1,10 +1,17 @@
-/** Embeds the committed OpenAPI contract in a TS module so every runtime
- * (Lambda bundle, tsx dev server, vitest) gets the same bytes without needing
- * a YAML loader. Run via `task gen:types`; `task gen:check` fails when stale. */
+/** Embeds text assets (the committed OpenAPI contract, the viz page) in TS
+ * modules so every runtime (Lambda bundle, tsx dev server, vitest) gets the
+ * same bytes without needing custom loaders. Run via `task gen:types`;
+ * `task gen:check` fails when stale. */
 import { readFileSync, writeFileSync } from "node:fs";
 
 const yaml = readFileSync("domain/contracts/api/todo-service.openapi.yaml", "utf8");
 writeFileSync(
   "domain/api/src/contract.ts",
   `// Generated from domain/contracts/api/todo-service.openapi.yaml by \`task gen:types\` — do not edit.\nexport const openapiYaml = ${JSON.stringify(yaml)};\n`,
+);
+
+const viz = readFileSync("platform/data-products/viz/index.html", "utf8");
+writeFileSync(
+  "platform/data-products/src/viz.ts",
+  `// Generated from platform/data-products/viz/index.html by \`task gen:types\` — do not edit.\nexport const vizHtml = ${JSON.stringify(viz)};\n`,
 );
