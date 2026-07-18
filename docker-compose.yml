@@ -1,11 +1,15 @@
 services:
   localstack:
-    image: localstack/localstack:latest
+    # Pinned: newer releases require a LOCALSTACK_AUTH_TOKEN even for the
+    # community services this stack uses.
+    image: localstack/localstack:4.5
     container_name: outcome-app-localstack
     ports:
       - "4566:4566"
     environment:
       - SERVICES=dynamodb,dynamodbstreams,sns,sqs,s3,events
       - EAGER_SERVICE_LOADING=1
+      # Queue URLs that resolve without wildcard DNS (offline-friendly).
+      - SQS_ENDPOINT_STRATEGY=path
     volumes:
       - "./volume:/var/lib/localstack"

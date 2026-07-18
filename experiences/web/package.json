@@ -1,0 +1,14 @@
+{
+  "name": "@todo/web",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@hono/node-server": "^1.13.0",
+    "@todo/auth-jwt": "*",
+    "hono": "^4.6.0"
+  },
+  "devDependencies": {
+    "@types/aws-lambda": "^8.10.145",
+    "@types/node": "^22.0.0"
+  }
+}

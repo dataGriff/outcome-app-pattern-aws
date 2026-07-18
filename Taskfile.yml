@@ -2,6 +2,13 @@ version: '3'
 tasks:
   up:
     desc: Run the whole stack locally — LocalStack + one Node process per service, on its own port
+    env:
+      AWS_ENDPOINT_URL: http://localhost:4566
+      AWS_REGION: eu-west-2
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      RATE_LIMIT: "off"
+      EVENTS_TOPIC_ARN: arn:aws:sns:eu-west-2:000000000000:todo-events
     cmds:
       - task: localstack:up
       - npx tsx local/bootstrap.ts
@@ -51,12 +58,77 @@ tasks:
       - npx tsc -p experiences/agent
       - npx tsc -p experiences/mobile
 
+  test:shared:
+    desc: "Shared JWT verification unit tests (hermetic, locally-signed keys)"
+    dir: shared/auth-jwt
+    cmds:
+      - npx vitest run
+
+  test:unit:
+    desc: Behaviour-service unit tests (real LocalStack tables, handlers in-process)
+    deps: [localstack:up]
+    dir: domain/api
+    cmds:
+      - npx vitest run tests/unit
+
+  test:integration:
+    desc: "Runtime contract conformance: AsyncAPI event + outbox round-trip + SSE routing + spec drift (LocalStack)"
+    deps: [localstack:up]
+    dir: domain/api
+    cmds:
+      - npx vitest run tests/integration
+
+  test:products:
+    desc: Data-product structural conformance against both data contracts (LocalStack S3)
+    deps: [localstack:up]
+    dir: platform/data-products
+    cmds:
+      - npx vitest run
+
+  test:agent:
+    desc: Agent MCP tools over the real streamable-http transport (hermetic)
+    dir: experiences/agent
+    cmds:
+      - npx vitest run
+
+  test:conformance:
+    desc: OpenAPI request-conformance fuzzing (Schemathesis) against the local Node server
+    deps: [localstack:up]
+    env:
+      AWS_ENDPOINT_URL: http://localhost:4566
+      AWS_REGION: eu-west-2
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      RATE_LIMIT: "off"
+    cmds:
+      - python3 -m pip install --quiet schemathesis
+      - npx tsx local/bootstrap.ts
+      - |
+        npx tsx domain/api/src/server.ts > /tmp/conformance-server.log 2>&1 &
+        DEV_PID=$!
+        trap "kill $DEV_PID 2>/dev/null" EXIT
+        for i in $(seq 1 60); do curl -sf http://localhost:8787/openapi.json > /dev/null && break; sleep 1; done
+        schemathesis run domain/contracts/api/todo-service.openapi.yaml --url http://localhost:8787 --exclude-path /events/stream
+
+  synth:
+    desc: Synthesize the CDK app (no credentials needed) — catches infra drift in CI
+    dir: platform/infra
+    cmds:
+      - npx cdk synth -q
+
+  deploy:
+    desc: Deploy all four stacks via CDK. Needs AWS credentials (CI assumes an OIDC role).
+    dir: platform/infra
+    cmds:
+      - npx cdk deploy --all --require-approval never --outputs-file ../../cdk-outputs.json
+
   ci:
-    desc: Lint all three contracts + typecheck, unit, integration and conformance tests
+    desc: Lint all three contracts + typecheck, synth, unit, integration and conformance tests
     cmds:
       - task: lint:all
       - task: gen:check
       - task: typecheck
+      - task: synth
       - task: test:shared
       - task: test:unit
       - task: test:integration
@@ -68,16 +140,19 @@ tasks:
     desc: Fail if the generated types are stale against the committed contract
     cmds:
       - task: gen:types
-      - git diff --exit-code domain/api/types experiences/mobile/src/api
+      - git diff --exit-code domain/api/types experiences/mobile/src/api domain/api/src/contract.ts platform/data-products/src/viz.ts experiences/web/src/page.ts
 
   gen:types:
     desc: Generate server handler types and the mobile client from the committed OpenAPI contract (one spec, two consumers)
     sources:
       - domain/contracts/api/todo-service.openapi.yaml
+      - platform/data-products/viz/index.html
+      - experiences/web/public/index.html
     cmds:
       - mkdir -p domain/api/types experiences/mobile/src/api
       - npx openapi-typescript domain/contracts/api/todo-service.openapi.yaml -o domain/api/types/api.d.ts
       - npx openapi-typescript domain/contracts/api/todo-service.openapi.yaml -o experiences/mobile/src/api/schema.ts
+      - npx tsx local/gen-contract.ts
 
   lint:openapi:
     desc: Validate the OpenAPI contract (source of truth for the HTTP API)

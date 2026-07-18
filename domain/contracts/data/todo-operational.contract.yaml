@@ -1,0 +1,66 @@
+dataContractSpecification: 1.2.0
+id: urn:outcome-app-pattern:data-product:todo-operational
+info:
+  title: Todo — Operational Awareness
+  version: 1.0.0
+  description: >
+    Purpose: operational awareness of todo activity — see and react to what is
+    happening now, event by event. Because this is the durable, per-event record, it
+    also serves long-term granular detail: audit, deep-dive, and reprocessing. This is
+    the raw data product, landed as append-only JSONL with the transport envelope
+    stripped. Deliberately content-free: the todo title (user content) and any email
+    are stripped by the consumer before landing — user_id is the opaque Cognito
+    `sub` claim, so no PII enters this long-retention layer.
+  owner: Data Team
+  contact:
+    name: Data Team
+    email: data@example.com
+
+servers:
+  raw:
+    type: s3
+    # Hive-style date partitions (dt=YYYY-MM-DD/); one JSONL file per ingest
+    # batch, compacted to one file per day once the day is sealed.
+    location: s3://todo-data-hungovercoders/todo-operational/**/*.jsonl
+    endpointUrl: https://s3.eu-west-2.amazonaws.com
+    format: json
+    delimiter: new_line
+
+models:
+  todo_operational:
+    description: One record per todo mutation event.
+    type: table
+    fields:
+      event_type:
+        type: string
+        description: Which mutation produced the event.
+        enum: [todo.created, todo.updated, todo.completed, todo.deleted]
+      todo_id:
+        type: string
+        description: The todo the event is about.
+      user_id:
+        type: string
+        description: The owning user — the opaque Cognito `sub` claim (never an email).
+      timestamp:
+        type: string
+        format: date-time
+        description: The time of the mutation.
+      channel:
+        type: string
+        description: The experience the mutation came from (self-declared; unrecognised callers record as api).
+        enum: [web, mobile, agent, api]
+      is_test:
+        type: boolean
+        description: Whether the caller declared this test traffic (e.g. the CI smoke) — real traffic is false.
+
+servicelevels:
+  freshness:
+    description: The stream is available within 1 hour of the event.
+    threshold: 1h
+    timestampField: todo_operational.timestamp
+  retention:
+    description: >
+      The durable system of record — the immutable, per-event raw log is retained
+      long-term (never deleted by the app) for audit, deep-dive and reprocessing.
+      The PII bar above (no titles, no emails) is what makes this retention safe.
+    period: P10Y

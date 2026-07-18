@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Todo Data Products</title>
+    <style>
+      body{font-family:system-ui,Segoe UI,Roboto,Helvetica,Arial;margin:2rem;max-width:52rem}
+      h1{margin-bottom:.25rem}
+      .muted{color:#888;font-size:.9rem}
+      .tabs{display:flex;gap:.5rem;margin:1rem 0}
+      .tabs button{font-size:1rem;padding:.5rem 1rem;border:1px solid #ccc;border-radius:.4rem;background:#f4f4f4;cursor:pointer}
+      .tabs button.active{background:#111;color:#fff;border-color:#111}
+      .metrics{display:flex;gap:1rem;margin:1rem 0;flex-wrap:wrap}
+      .metric{border:1px solid #eee;border-radius:.5rem;padding:.75rem 1.25rem;min-width:6rem}
+      .metric .value{font-size:1.6rem;font-weight:700}
+      table{border-collapse:collapse;width:100%;margin:1rem 0}
+      th,td{text-align:left;padding:.35rem .6rem;border-bottom:1px solid #eee;font-variant-numeric:tabular-nums}
+      canvas{max-height:320px}
+      .warn{background:#fff7e0;border:1px solid #f0d580;border-radius:.4rem;padding:.6rem 1rem}
+      button.refresh{font-size:.9rem;padding:.4rem .8rem}
+    </style>
+  </head>
+  <body>
+    <h1>Todo Data Products</h1>
+    <p class="muted">Analytical reads come from the data products in object storage — never from
+      the domain's operational store. Both products are PII-free: no titles, no emails,
+      user ids are opaque. <button id="refresh" class="refresh">🔄 Refresh</button>
+      <span id="refreshed" class="muted"></span></p>
+
+    <div class="tabs">
+      <button id="tab-operational" class="active">Operational Awareness</button>
+      <button id="tab-performance">Performance</button>
+    </div>
+
+    <section id="pane-operational">
+      <p class="muted">React to what's happening now — every todo mutation, in granular detail
+        (the <code>todo-operational</code> product, raw JSONL).</p>
+      <div id="op-content"></div>
+      <canvas id="op-chart"></canvas>
+    </section>
+
+    <section id="pane-performance" hidden>
+      <p class="muted">Created vs completed per day — the burn-up view
+        (the <code>todo-performance</code> product, curated Parquet).
+        <button id="recompute" class="refresh">⚙️ Recompute performance</button>
+        <span id="recomputed" class="muted"></span></p>
+      <div id="perf-content"></div>
+      <canvas id="perf-chart"></canvas>
+      <canvas id="channel-chart"></canvas>
+    </section>
+
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+    <script>
+      const TYPE_MAP = {
+        'todo.created': '#1f6feb',
+        'todo.updated': '#ffb224',
+        'todo.completed': '#30a46c',
+        'todo.deleted': '#e5484d',
+      };
+      const TYPES = Object.keys(TYPE_MAP);
+      const CHANNEL_COLOURS = ['#1f6feb', '#30a46c', '#ffb224', '#8e4ec6'];
+      const short = (t) => t.replace('todo.', '');
+      let opChart = null, perfChart = null, channelChart = null;
+
+      function tab(active) {
+        for (const name of ['operational', 'performance']) {
+          document.getElementById('tab-' + name).classList.toggle('active', name === active);
+          document.getElementById('pane-' + name).hidden = name !== active;
+        }
+      }
+      document.getElementById('tab-operational').onclick = () => tab('operational');
+      document.getElementById('tab-performance').onclick = () => tab('performance');
+
+      async function loadOperational() {
+        const rows = await (await fetch('/products/todo-operational')).json();
+        const content = document.getElementById('op-content');
+        if (!rows.length) {
+          content.innerHTML = '<p class="warn">No events yet. Add a todo to see activity.</p>';
+          if (opChart) { opChart.destroy(); opChart = null; }
+          return;
+        }
+        const latest = rows.slice(0, 10).map(r =>
+          `<tr><td>${short(r.event_type)}</td><td>${r.channel}${r.is_test ? ' <em>(test)</em>' : ''}</td><td>${r.todo_id.slice(0, 8)}…</td><td>${r.timestamp}</td></tr>`).join('');
+        const testCount = rows.filter(r => r.is_test).length;
+        content.innerHTML =
+          `<div class="metrics"><div class="metric"><div class="value">${rows.length - testCount}</div>Recent events (real)</div>` +
+          `<div class="metric"><div class="value">${testCount}</div>Test events</div></div>` +
+          `<strong>Latest activity</strong><table><tr><th>event</th><th>channel</th><th>todo</th><th>timestamp</th></tr>${latest}</table>`;
+        const counts = {};
+        for (const r of rows) counts[r.event_type] = (counts[r.event_type] || 0) + 1;
+        const labels = Object.keys(counts);
+        if (opChart) opChart.destroy();
+        opChart = new Chart(document.getElementById('op-chart'), {
+          type: 'bar',
+          data: { labels: labels.map(short), datasets: [{ data: labels.map(l => counts[l]),
+            backgroundColor: labels.map(l => TYPE_MAP[l] || '#888'), borderColor: '#000', borderWidth: 1 }] },
+          options: { plugins: { legend: { display: false } } },
+        });
+      }
+
+      async function loadPerformance() {
+        const all = await (await fetch('/products/todo-performance')).json();
+        const content = document.getElementById('perf-content');
+        if (!all.length) {
+          content.innerHTML = '<p class="warn">No aggregate yet. The summariser writes todo-performance on its next run.</p>';
+          if (perfChart) { perfChart.destroy(); perfChart = null; }
+          if (channelChart) { channelChart.destroy(); channelChart = null; }
+          return;
+        }
+        // Real usage drives the charts; test volume is shown, not mixed in.
+        const rows = all.filter(r => !r.is_test);
+        const testTotal = all.filter(r => r.is_test).reduce((s, r) => s + r.count, 0);
+        const latestDate = all.map(r => r.date).sort().at(-1);
+        const today = rows.filter(r => r.date === latestDate);
+        const metrics = TYPES.map(type => {
+          const value = today.filter(r => r.event_type === type).reduce((s, r) => s + r.count, 0);
+          return `<div class="metric"><div class="value">${value}</div>${short(type)}</div>`;
+        }).join('') + `<div class="metric"><div class="value">${testTotal}</div>test (all days)</div>`;
+        content.innerHTML = `<strong>Current status — ${latestDate} (real traffic)</strong><div class="metrics">${metrics}</div><strong>Created vs completed per day</strong>`;
+        const dates = [...new Set(rows.map(r => r.date))].sort();
+        const datasets = TYPES.map(type => ({
+          label: short(type),
+          data: dates.map(d => rows.filter(r => r.date === d && r.event_type === type).reduce((s, r) => s + r.count, 0)),
+          backgroundColor: TYPE_MAP[type],
+        }));
+        if (perfChart) perfChart.destroy();
+        perfChart = new Chart(document.getElementById('perf-chart'), {
+          type: 'bar', data: { labels: dates, datasets },
+        });
+        // Where todos are generated: created events per channel per day.
+        const created = rows.filter(r => r.event_type === 'todo.created');
+        const channels = [...new Set(created.map(r => r.channel))].sort();
+        const channelDatasets = channels.map((channel, i) => ({
+          label: channel,
+          data: dates.map(d => created.filter(r => r.date === d && r.channel === channel).reduce((s, r) => s + r.count, 0)),
+          backgroundColor: CHANNEL_COLOURS[i % CHANNEL_COLOURS.length],
+        }));
+        if (channelChart) channelChart.destroy();
+        channelChart = new Chart(document.getElementById('channel-chart'), {
+          type: 'bar',
+          data: { labels: dates, datasets: channelDatasets },
+          options: { scales: { x: { stacked: true }, y: { stacked: true } }, plugins: { title: { display: true, text: 'Todos created, by channel' } } },
+        });
+      }
+
+      async function refresh() {
+        await Promise.all([loadOperational(), loadPerformance()]);
+        document.getElementById('refreshed').textContent = 'Last refreshed: ' + new Date().toLocaleTimeString();
+      }
+      document.getElementById('refresh').onclick = refresh;
+
+      async function recompute() {
+        const btn = document.getElementById('recompute');
+        const note = document.getElementById('recomputed');
+        btn.disabled = true;
+        note.textContent = 'Running summariser…';
+        const res = await (await fetch('/run/summarise', { method: 'POST' })).json();
+        note.textContent = `Recomputed ${res.rows} rows at ` + new Date().toLocaleTimeString();
+        await loadPerformance();
+        btn.disabled = false;
+      }
+      document.getElementById('recompute').onclick = recompute;
+
+      refresh();
+    </script>
+  </body>
+</html>

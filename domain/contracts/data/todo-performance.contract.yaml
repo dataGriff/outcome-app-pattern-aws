@@ -1,0 +1,53 @@
+dataContractSpecification: 1.2.0
+id: urn:outcome-app-pattern:data-product:todo-performance
+info:
+  title: Todo — Performance & Status
+  version: 1.0.0
+  description: >
+    Purpose: todo activity over time, plus current status at a glance. Daily counts
+    per event type let consumers see creation vs completion trends (a burn-up view)
+    and where things stand right now. This is the curated data product, produced by
+    the summariser from the operational stream and stored as typed, columnar Parquet.
+    Like its source it is PII-free — aggregated across users, no titles, no emails.
+  owner: Data Team
+  contact:
+    name: Data Team
+    email: data@example.com
+
+servers:
+  aggregate:
+    type: s3
+    # Partitioned per day (dt=YYYY-MM-DD/); sealed days are written once, the
+    # open window is recomputed each run.
+    location: s3://todo-data-hungovercoders/todo-performance/**/*.parquet
+    endpointUrl: https://s3.eu-west-2.amazonaws.com
+    format: parquet
+
+models:
+  todo_performance:
+    description: Count of todo mutation events per event type, channel and traffic kind per day.
+    type: table
+    fields:
+      date:
+        type: string
+        description: The day of the aggregation (YYYY-MM-DD).
+      event_type:
+        type: string
+        description: The event type being aggregated.
+        enum: [todo.created, todo.updated, todo.completed, todo.deleted]
+      channel:
+        type: string
+        description: The experience the events came from.
+        enum: [web, mobile, agent, api]
+      is_test:
+        type: boolean
+        description: Whether the events were declared test traffic — consumers chart real usage with is_test = false.
+      count:
+        type: integer
+        description: The number of events for the (type, channel, is_test) combination on the day.
+
+servicelevels:
+  frequency:
+    description: Recomputed on a regular cadence from the operational stream.
+    type: batch
+    cron: "0 * * * *"
