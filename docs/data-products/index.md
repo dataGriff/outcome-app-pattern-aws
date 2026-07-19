@@ -21,30 +21,40 @@ where todos are generated, with test volume kept out of real trends.
 
 ```
 todo-operational/dt=YYYY-MM-DD/<ts>-<id>.jsonl   # bronze — immutable, date-partitioned
-todo-operational/dt=YYYY-MM-DD/part-0000.jsonl   #   sealed day, fragments compacted to one
-todo-performance/dt=YYYY-MM-DD/part.parquet      # silver — per-day curated Parquet
-_state/summariser.json                             # watermark: { "sealedThrough": "YYYY-MM-DD" }
+todo-operational/dt=YYYY-MM-DD/part-0000.jsonl   #   closed day, fragments compacted to one
+todo-performance/date=YYYY-MM-DD/data_0.parquet  # silver — per-day curated Parquet (dbt-written)
 ```
 
-## The incremental summariser
+## The dbt summariser
 
-The summariser is **incremental**: each run recomputes only the open window (today + a grace
-day — `SUMMARISER_OPEN_DAYS`, default 2), then seals each closed day exactly once:
+The transform that publishes `todo-performance` is a **dbt project** —
+[`platform/data-products/transform/`](../../platform/data-products/transform/dbt_project.yml)
+— run by the `todo-summariser` Lambda (a container image: dbt + DuckDB reading and writing
+S3 directly, no warehouse). The DAG is deliberately legible:
 
-1. writes its per-day Parquet under `todo-performance/dt=…/` (via `hyparquet-writer` — no
-   engine, just bytes),
-2. compacts its raw fragments to a single `part-0000.jsonl`,
-3. advances the watermark in `_state/summariser.json`.
+```
+source raw.todo_operational  →  stg_todo_operational  →  todo_performance
+   (bronze JSONL, hive-read)      (typed view)            (external Parquet, partitioned by date)
+```
 
-Sealed days are **never listed or read again**, so per-run work is bounded regardless of how
-large the archive grows. Analytical reads hit the curated per-day Parquets (and the recent
-operational window); the full archive is an occasional audit read straight from S3.
+Each hourly run is a **full recompute** (the source repo's `summarise_daily.py` precedent —
+honest at this volume): clear the product prefix, `dbt build` (which also runs the schema
+tests mirroring the [data contract](../contracts/index.md)), and report the row count. There
+is no watermark; the published lineage DAG (`dbt docs`, deployed to GitHub Pages by CI) is
+the documentation of how the performance publication is created. Scale levers when full
+recompute stops being honest: dbt incremental models over the same DAG, or the
+[Iceberg step](#table-format-storage-iceberg--scale-lever) below.
+
+What dbt cannot do — merge a closed day's many small bronze JSONL fragments into one file —
+stays TypeScript housekeeping: the `todo-compaction` Lambda compacts every day older than the
+open window (`SUMMARISER_OPEN_DAYS`, default 2) on a daily schedule, idempotently.
 
 ## Read surface
 
 The `todo-data-products` Lambda (buffered Function URL) serves both products as JSON at
-`/products/todo-operational` and `/products/todo-performance`, triggers a run via
-`POST /run/summarise`, and renders the burn-up visualisation at `/`.
+`/products/todo-operational` and `/products/todo-performance`, triggers the summariser Lambda
+via `POST /run/summarise` (locally: `task summarise`), and renders the burn-up visualisation
+at `/`.
 
 ## Cold tiering (paid lever)
 
@@ -67,6 +77,6 @@ This demo keeps **plain Parquet**: the curated product is tiny per-day aggregate
 reader and no query engine, and the summariser Lambda writes Parquet directly — whereas Iceberg
 writes want a compute engine (PyIceberg / Spark / Athena) to commit the manifests/snapshots.
 Reach for Iceberg when the curated product grows to large, long-history, multi-consumer
-analytics that need ACID appends and external-engine queries. It's the grown-up form of the
-[incremental summariser](#the-incremental-summariser) above: each sealed day here is, in
-effect, an Iceberg snapshot-per-commit with a hand-rolled watermark.
+analytics that need ACID appends and external-engine queries. The dbt DAG above is the
+natural on-ramp: dbt-duckdb (or dbt-athena) can materialise the same models to Iceberg
+tables when that day comes, without the transform definition moving.

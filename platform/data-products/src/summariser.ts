@@ -1,19 +1,15 @@
-/** Incremental summariser: roll the todo-operational events up into the
- * todo-performance curated data product, one day at a time.
+/** Housekeeping and read paths for the S3 data products.
  *
- * The raw todo-operational log is the durable system of record — immutable,
- * date-partitioned (dt=YYYY-MM-DD), kept forever. Rather than re-scan the whole
- * archive every run (the source repo's summarise_daily.py full recompute), this
- * reads only the *open window* (today + a grace day) and seals each closed day
- * exactly once: aggregate → per-day Parquet → compact its raw fragments →
- * advance a watermark. Sealed days are never listed or read again.
+ * The todo-performance transform itself lives in the dbt project
+ * (../transform) — the summariser role runs `dbt build` in its own container
+ * Lambda, full recompute per run. What remains here is the storage-tier
+ * housekeeping dbt can't do (compacting a closed day's many small JSONL
+ * fragments into one file) and the read helpers the products surface uses.
  */
-import { parquetWriteBuffer } from "hyparquet-writer";
 import { OPERATIONAL_PREFIX, partitionPrefix } from "./consumer";
 import type { Env } from "./env";
 
 export const PERFORMANCE_PREFIX = "todo-performance/";
-export const WATERMARK_KEY = "_state/summariser.json";
 const COMPACTED_NAME = "part-0000.jsonl";
 const DEFAULT_OPEN_DAYS = 2;
 
@@ -32,11 +28,6 @@ export interface PerformanceRow {
   channel: string;
   is_test: boolean;
   count: number;
-}
-
-/** The silver key for a day's curated Parquet (partitioned dt=YYYY-MM-DD). */
-export function performanceKey(day: string): string {
-  return `${PERFORMANCE_PREFIX}dt=${day}/part.parquet`;
 }
 
 function today(): string {
@@ -87,48 +78,9 @@ export async function readDay(env: Env, day: string): Promise<OperationalRow[]> 
   return rows;
 }
 
-function aggregateDay(day: string, rows: OperationalRow[]): PerformanceRow[] {
-  // One count per (event_type, channel, is_test) — the dimensions consumers
-  // slice by: real usage per channel, test volume kept separate.
-  const counts = new Map<string, PerformanceRow>();
-  for (const row of rows) {
-    const key = `${row.event_type} ${row.channel} ${row.is_test}`;
-    const entry = counts.get(key);
-    if (entry) entry.count += 1;
-    else {
-      counts.set(key, {
-        date: day,
-        event_type: row.event_type,
-        channel: row.channel,
-        is_test: row.is_test,
-        count: 1,
-      });
-    }
-  }
-  return [...counts.values()].sort(
-    (a, b) =>
-      a.event_type.localeCompare(b.event_type) ||
-      a.channel.localeCompare(b.channel) ||
-      Number(a.is_test) - Number(b.is_test),
-  );
-}
-
-async function writeDayParquet(env: Env, day: string, agg: PerformanceRow[]): Promise<void> {
-  if (agg.length === 0) return;
-  const buffer = parquetWriteBuffer({
-    columnData: [
-      { name: "date", data: agg.map((r) => r.date), type: "STRING" },
-      { name: "event_type", data: agg.map((r) => r.event_type), type: "STRING" },
-      { name: "channel", data: agg.map((r) => r.channel), type: "STRING" },
-      { name: "is_test", data: agg.map((r) => r.is_test), type: "BOOLEAN" },
-      { name: "count", data: agg.map((r) => r.count), type: "INT32" },
-    ],
-  });
-  await env.OBJECT_STORAGE.put(performanceKey(day), buffer);
-}
-
 /** Merge a sealed day's many small JSONL fragments into one file, keeping all
- * data. Write the compacted file, then delete the fragments it replaced. */
+ * data. Write the compacted file, then delete the fragments it replaced.
+ * Idempotent: a day that is already one compacted file is a no-op. */
 async function compactDay(env: Env, day: string): Promise<void> {
   const prefix = partitionPrefix(day);
   const compactedKey = `${prefix}${COMPACTED_NAME}`;
@@ -156,48 +108,14 @@ async function compactDay(env: Env, day: string): Promise<void> {
   await env.OBJECT_STORAGE.delete(fragments);
 }
 
-async function readWatermark(env: Env): Promise<string | null> {
-  const object = await env.OBJECT_STORAGE.get(WATERMARK_KEY);
-  if (object === null) return null;
-  return (JSON.parse(await object.text()) as { sealedThrough: string | null }).sealedThrough;
-}
-
-async function writeWatermark(env: Env, sealedThrough: string): Promise<void> {
-  await env.OBJECT_STORAGE.put(WATERMARK_KEY, JSON.stringify({ sealedThrough }), {
-    contentType: "application/json",
-  });
-}
-
-export async function summariseOnce(env: Env): Promise<number> {
+/** Compact every closed day (older than the open window). No watermark: the
+ * per-day no-op guard makes re-runs free, and days can never reopen. */
+export async function compactClosedDays(env: Env): Promise<void> {
   const openDays = Number(env.SUMMARISER_OPEN_DAYS ?? "") || DEFAULT_OPEN_DAYS;
   const openFrom = addDays(today(), -(openDays - 1)); // inclusive earliest open date
-  const partitions = await listPartitionDates(env);
-  let sealedThrough = await readWatermark(env);
-  let total = 0;
-
-  // Seal each closed day exactly once: read raw, write its Parquet, compact its
-  // fragments, advance the watermark. Partitions are sorted ascending.
-  for (const day of partitions) {
-    if (day >= openFrom) continue; // still in the open window
-    if (sealedThrough !== null && day <= sealedThrough) continue; // already sealed
-    const agg = aggregateDay(day, await readDay(env, day));
-    await writeDayParquet(env, day, agg);
-    await compactDay(env, day);
-    sealedThrough = day;
-    await writeWatermark(env, day);
-    total += agg.length;
+  for (const day of await listPartitionDates(env)) {
+    if (day < openFrom) await compactDay(env, day);
   }
-
-  // Recompute the open window from raw each run (bounded to openDays, not history).
-  for (const day of partitions) {
-    if (day < openFrom) continue;
-    const agg = aggregateDay(day, await readDay(env, day));
-    await writeDayParquet(env, day, agg);
-    total += agg.length;
-  }
-
-  if (total === 0) console.log("No raw events yet; nothing to summarise.");
-  return total;
 }
 
 /** Read only the most recent partitions of the raw product — the operational

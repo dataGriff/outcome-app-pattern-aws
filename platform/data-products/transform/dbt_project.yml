@@ -1,0 +1,12 @@
+name: todo_transform
+version: "1.0.0"
+profile: todo_transform
+
+model-paths: ["models"]
+
+models:
+  todo_transform:
+    staging:
+      +materialized: view
+    marts:
+      +materialized: external

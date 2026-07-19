@@ -1,0 +1,28 @@
+# Committed on purpose: nothing here is secret. The prod target rides the
+# Lambda execution role via duckdb's credential chain; the local target points
+# at LocalStack with the same dummy creds the rest of the stack uses.
+todo_transform:
+  target: "{{ env_var('DBT_TARGET', 'prod') }}"
+  outputs:
+    prod:
+      type: duckdb
+      path: ":memory:"
+      threads: 1
+      extensions: [httpfs]
+      secrets:
+        - type: s3
+          provider: credential_chain
+          region: "{{ env_var('AWS_REGION', 'eu-west-2') }}"
+    local:
+      type: duckdb
+      path: ":memory:"
+      threads: 1
+      extensions: [httpfs]
+      secrets:
+        - type: s3
+          key_id: "{{ env_var('AWS_ACCESS_KEY_ID', 'test') }}"
+          secret: "{{ env_var('AWS_SECRET_ACCESS_KEY', 'test') }}"
+          region: "{{ env_var('AWS_REGION', 'eu-west-2') }}"
+          endpoint: "{{ env_var('S3_ENDPOINT', 'localhost:4566') }}"
+          url_style: path
+          use_ssl: false

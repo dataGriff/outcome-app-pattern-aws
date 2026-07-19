@@ -22,8 +22,12 @@ export interface ObjectStorage {
 
 export interface Env {
   OBJECT_STORAGE: ObjectStorage;
-  /** Days kept "open" (recomputed each run) before a day is sealed; default 2. */
+  /** Days kept "open" (uncompacted) before a closed day's fragments are
+   * merged; default 2. */
   SUMMARISER_OPEN_DAYS?: string;
+  /** The summariser Lambda's function name — POST /run/summarise invokes it.
+   * Unset locally (run `task summarise` instead). */
+  SUMMARISER_FUNCTION?: string;
   /** Cognito identity for the read surface. Set both to gate /products/* and
    * /run/summarise. Unset = open. */
   AUTH_ISSUER?: string;

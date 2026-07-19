@@ -74,7 +74,7 @@ flowchart TB
     events{{"SNS todo-events → SQS todo-events-operational"}}
     streaming["Streaming<br/>SQS consumer · strips title"]
     raw[("S3<br/>todo-operational · JSONL")]
-    summariser["Summariser<br/>hourly EventBridge cron"]
+    summariser["Summariser<br/>dbt · hourly EventBridge cron"]
     curated[("S3<br/>todo-performance · Parquet")]
     viz["Visualisation<br/>static page + /products/*"]
     events --> streaming --> raw --> summariser --> curated --> viz
@@ -103,7 +103,7 @@ constructs live in the `platform/infra` CDK stacks (`TodoAuth` opt-in, `TodoDoma
 | SSE bridge | in-API NATS subscriber | in-handler poll loop over the outbox `by_user` GSI — the `sub` partition key **is** the isolation; self-terminates at ~13.5 min, clients reconnect |
 | streaming | bento | `todo-streaming-consumer` Lambda (SQS event source) → JSONL to S3 (strips the todo title — no user content in the analytical layer) |
 | object-storage | SeaweedFS (S3) | S3 bucket `todo-data-hungovercoders` (pinned by the data contracts) |
-| summariser | pandas loop | `todo-summariser` Lambda, hourly EventBridge cron → Parquet |
+| summariser | pandas loop | `todo-summariser` Lambda (container image: **dbt + DuckDB**, full recompute) — hourly EventBridge cron → partitioned Parquet; the lineage DAG is published by CI. `todo-compaction` Lambda handles the bronze fragment merge dbt can't |
 | visualisation | Streamlit | `todo-data-products` Lambda — static page + `/products/*` read endpoints |
 | web experience | Flask | `todo-web` Lambda (embedded page + same-origin proxy, JWT forwarded on every call; the browser runs the Cognito PKCE flow itself) |
 | mobile experience | Expo/React Native | Expo port — Cognito Hosted UI via `expo-auth-session`, sends the ID token; points at the deployed API; bearer-auth SSE reader |

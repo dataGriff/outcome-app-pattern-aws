@@ -31,6 +31,37 @@ jobs:
       - name: task ci
         run: task ci
 
+  # The transform's lineage DAG, published for consumers: dbt docs → Pages.
+  # (Repo setting "Pages → Source: GitHub Actions" must be enabled once.)
+  dag-docs:
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: dbt docs generate
+        working-directory: platform/data-products/transform
+        env:
+          DBT_TARGET: local
+        run: |
+          python3 -m pip install --quiet "dbt-duckdb~=1.9.0"
+          dbt docs generate --static --empty-catalog --project-dir . --profiles-dir .
+          mkdir -p site && cp target/static_index.html site/index.html
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: platform/data-products/transform/site
+      - id: deployment
+        uses: actions/deploy-pages@v4
+
   deploy:
     needs: test
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'

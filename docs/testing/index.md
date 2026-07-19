@@ -29,11 +29,15 @@ Function URLs) is covered by the post-deploy verify smoke instead.
   declared `X-Channel`/`X-Test` flow into the event, unrecognised channels record as `api`);
   the transactional outbox with a full Streams→SNS→SQS round-trip plus the backstop sweep;
   spec drift (39 tests across `domain/api`); the queue consumer landing partitioned JSONL
-  **with the todo title stripped** and the origin fields kept, the summariser's per-day
-  Parquet split by `(event_type, channel, is_test)` + day-sealing + watermark + incremental
-  skip, the read surface and viz (9 tests); and the agent's MCP tools over the real
+  **with the todo title stripped** and the origin fields kept, the bronze compaction
+  housekeeping, the read surface and viz (9 tests); and the agent's MCP tools over the real
   streamable-http transport, whose mocked user-aware domain 401s calls without the forwarded
   bearer (1 test).
+- **The transform gate** (`task test:transform`) — seeds a fixture bucket in LocalStack, runs
+  the **real dbt build** (the same entrypoint the summariser Lambda runs: models plus the
+  schema tests mirroring the contract), then asserts the landed Parquet — file schema exactly
+  the contract's five columns, counts right, a clean second full recompute, and the PII bar
+  (no title anywhere in the DAG's output).
 - **User isolation** (`user-isolation.test.ts`) — alice and bob at the db seam: list / get /
   patch / delete never cross users. HTTP-level cross-user tests aren't possible hermetically
   (a second identity would need a real Cognito JWT and remote JWKS), but every handler maps
@@ -62,7 +66,8 @@ create ×3 (asserting the contract shape), list, PATCH to completed (asserting
 duplicate-broadcast race check: two near-simultaneous writes must each reach the stream
 exactly once, despite the publish-before-mark relay and the backstop sweep overlapping),
 SNS→SQS delivery to the operational product **with an explicit no-`title`-field assertion
-(the PII gate) and an `is_test`/`channel` origin assertion**, and the Parquet summariser —
+(the PII gate) and an `is_test`/`channel` origin assertion**, and the dbt summariser (invoked
+through `POST /run/summarise` → the container Lambda) —
 then runs the real **`datacontract test`** against both products straight from S3 (the
 endpoint is declared in each contract; the OIDC role's session credentials are mapped to the
 `DATACONTRACT_S3_*` env names). See [deployment](../deployment/index.md).

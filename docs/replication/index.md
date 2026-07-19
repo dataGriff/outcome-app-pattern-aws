@@ -9,10 +9,10 @@ the platform bindings moved.
 
 **What generalised unchanged, twice now:** the contract-first order of work, the three zones,
 the per-user seam (verify the caller, scope every row by `sub`), the transactional outbox with
-publish-before-mark (duplicates possible, loss impossible), the watermark summariser with its
-open window and day-sealing, the PII gate at the streaming consumer, the dev-identity fallback
-that keeps local dev and the hermetic gates token-free, and the single `task ci` / `task
-deploy` that agents, developers, and CI all run.
+publish-before-mark (duplicates possible, loss impossible), the summariser role feeding the
+curated product from the immutable bronze log, the PII gate at the streaming consumer, the
+dev-identity fallback that keeps local dev and the hermetic gates token-free, and the single
+`task ci` / `task deploy` that agents, developers, and CI all run.
 
 **What each platform forced to change** — every one of these is a binding behind a role name,
 not a change to the pattern:
@@ -25,6 +25,7 @@ not a change to the pattern:
 | Channel → API wiring | service bindings | plain Function URLs, with the web proxy owning `x-channel` |
 | Identity injection | Cloudflare Access at the edge | client-side OAuth + PKCE against the Cognito Hosted UI |
 | Agent transport | `McpAgent` Durable Object (`/sse` + `/mcp`) | stateless streamable-http `/mcp` only — the session-stateful `/sse` transport needed DO state and was dropped |
+| Summariser definition | bespoke TypeScript (watermark + day-sealing, `hyparquet-writer`) | a **dbt DAG** (dbt-duckdb in a container Lambda, full recompute; lineage published by CI) — the transform's *definition* moved from imperative code to declarative SQL, but the role and its platform residency did not move |
 
 See the [architecture role mapping](../architecture/index.md#this-implementation) for the full
 table and the reasoning behind each binding.

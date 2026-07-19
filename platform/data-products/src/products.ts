@@ -8,10 +8,10 @@ import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { parquetReadObjects } from "hyparquet";
 import type { Env } from "./env";
+import { InvokeCommand, LambdaClient } from "@aws-sdk/client-lambda";
 import {
   listPerformanceKeys,
   readRecentOperational,
-  summariseOnce,
   type PerformanceRow,
 } from "./summariser";
 
@@ -69,9 +69,20 @@ export function createProductsApp(env: Env): Hono {
     return c.json(rows);
   });
 
+  // The transform runs in the summariser's own container Lambda (dbt); this
+  // trigger invokes it synchronously and passes its {"rows": N} through.
+  // Locally the function doesn't exist — run `task summarise` instead.
   app.post("/run/summarise", async (c) => {
-    const rows = await summariseOnce(env);
-    return c.json({ rows });
+    if (!env.SUMMARISER_FUNCTION) {
+      return c.json({ detail: "summariser not wired here — run `task summarise`" }, 501);
+    }
+    const response = await new LambdaClient({}).send(
+      new InvokeCommand({ FunctionName: env.SUMMARISER_FUNCTION, Payload: "{}" }),
+    );
+    if (response.FunctionError) {
+      return c.json({ detail: "summarise run failed" }, 502);
+    }
+    return c.json(JSON.parse(new TextDecoder().decode(response.Payload)));
   });
 
   return app;

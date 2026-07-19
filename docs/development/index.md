@@ -16,7 +16,9 @@ task up      # domain :8787  data-products :8788  web :8789  agent :8790
 
 Then open the web channel at http://localhost:8789, run the mobile app with `task run:mobile`,
 point an MCP client at http://localhost:8790/mcp (see [experiences](../experiences/index.md)),
-or create a todo with `task post:api`.
+or create a todo with `task post:api`. `task summarise` runs the dbt transform against
+LocalStack (needs Python 3.11+; it pip-installs `dbt-duckdb`) — the local stand-in for the
+hourly summariser Lambda, since the container isn't deployed locally.
 
 ## LocalStack + multi-process dev
 
@@ -39,7 +41,8 @@ behaves like the deployed topology.
 - **One Taskfile.** Any repetitive command CI also needs lives in `Taskfile.yml`, so agents,
   developers, and CI run the same thing. `task ci` runs the whole hermetic suite (contract
   lints, generated-types staleness, typecheck across every service + mobile, `cdk synth`,
-  shared / unit / integration / data-product / agent tests, and Schemathesis vs the local
-  Node server). Deploy is `task deploy` — see [deployment](../deployment/index.md).
+  shared / unit / integration / data-product / transform (dbt) / agent tests, and Schemathesis
+  vs the local Node server). Deploy is `task deploy` — see
+  [deployment](../deployment/index.md).
 - **Role-named constructs, honest implementation names** in the CDK stacks (see
   [architecture](../architecture/index.md)).

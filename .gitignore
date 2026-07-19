@@ -12,3 +12,9 @@ cdk.out/
 .hypothesis/
 cdk-outputs.json
 volume/
+
+# dbt artefacts (transform runs write to /tmp; docs generate writes here)
+platform/data-products/transform/target/
+platform/data-products/transform/logs/
+platform/data-products/transform/dbt_packages/
+__pycache__/
