@@ -12,12 +12,15 @@ experiences, so the experiences' `DOMAIN_API_URL` is wired from an already-live 
 | --- | --- |
 | `TodoAuth` | opt-in (`-c auth=on`): the `todo-users` Cognito pool, Hosted UI, three PKCE clients — see [security](../security/index.md) |
 | `TodoDomain` | the DynamoDB tables (single-sourced from `domain/api/src/store/names.ts`, rendered as `CfnTable`), `todo-behaviour-service` behind a **streaming** Function URL, `todo-outbox-relay` on the outbox stream (INSERT filter, batch 50, bisect-on-error, `ReportBatchItemFailures`, DLQ) plus the 15-minute EventBridge backstop rule (`{"source":"backstop"}`) |
-| `TodoPlatform` | the `todo-data-hungovercoders` bucket (pinned by the data contracts — override `-c bucket=...` only if you change them too), the `todo-events-operational` queue + DLQ subscribed raw to the events topic, `todo-streaming-consumer` (SQS batches of 25 / 5 s), `todo-summariser` on an hourly cron, and `todo-data-products` behind a buffered Function URL |
+| `TodoPlatform` | the `todo-data-hungovercoders` bucket (pinned by the data contracts — override `-c bucket=...` only if you change them too), the `todo-events-operational` queue + DLQ subscribed raw to the events topic, `todo-streaming-consumer` (SQS batches of 25 / 5 s), `todo-summariser` (the dbt transform) on an hourly cron, `todo-compaction` on a daily cron, and `todo-data-products` behind a buffered Function URL |
 | `TodoExperiences` | `todo-web` and `todo-agent`, each behind a **streaming** Function URL (web pipes the SSE proxy; the MCP transport replies over SSE) |
 
-Every function is a `NodejsFunction` (esbuild-bundled, `nodejs22.x`, 256 MB); the
-behaviour/web/agent functions get the 15-minute timeout — the ceiling the in-app ~13.5-minute
-SSE deadline stays under.
+Every function is a `NodejsFunction` (esbuild-bundled, `nodejs22.x`, 256 MB) except
+`todo-summariser`, which is a **container image** (`DockerImageFunction` — dbt + DuckDB don't
+fit a zip; 1024 MB, 10-minute timeout). Deploys therefore need Docker running (GitHub runners
+have it), and the image lands in the ECR repository `cdk bootstrap` created. The
+behaviour/web/agent functions get the 15-minute timeout — the ceiling the in-app
+~13.5-minute SSE deadline stays under.
 
 ## One-time cloud setup
 
@@ -34,7 +37,9 @@ SSE deadline stays under.
 ## CI flow
 
 On push to `main`: `test` (the hermetic `task ci`, LocalStack via the runner's Docker) →
-`deploy` (assumes the OIDC role, `task deploy`, uploads `cdk-outputs.json`) → `verify`. The
+`deploy` (assumes the OIDC role, `task deploy`, uploads `cdk-outputs.json`) → `verify`, plus
+`dag-docs` — `dbt docs generate --static` publishing the transform's lineage DAG to GitHub
+Pages (enable **Settings → Pages → Source: GitHub Actions** once). The
 **verify** job smoke-tests the deployed stack end to end as the dev fallback identity, with
 `X-Test: true` on every write so smoke rows land marked as test traffic — create ×3, list,
 PATCH to completed, the per-user SSE feed (with the duplicate-broadcast race check),
@@ -133,6 +138,8 @@ A backstop so runaway usage reaches you before the bill does. This is a **consol
    DynamoDB provisioned capacity (25 RCU/WCU + 25 GB), SNS, SQS, and the Cognito Lite tier
    are **always-free**; **S3 is not** (the 5 GB tier lapses after 12 months) — and storage is
    the unbounded one, since every event is retained as the system of record in `todo-data-*`.
+   The summariser's **container image in ECR** is also 12-month-free (500 MB private
+   storage), then pennies per month.
 3. The other ceiling the pattern leans on: each open SSE stream **pins a Lambda for up to
    ~13.5 minutes** (256 MB × ~810 s ≈ 200 GB-seconds per connection, spent from the 400k
    GB-second pool) — fine for a reference, worth alarming on before real concurrent users.

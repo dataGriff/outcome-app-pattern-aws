@@ -76,15 +76,15 @@ export class PlatformStack extends Stack {
     );
     objectStorage.grantReadWrite(consumer);
 
-    // Summariser role — hourly watermark run sealing days into Parquet.
-    const summariser = new NodejsFunction(this, "Summariser", {
+    // Summariser role — the dbt transform, hourly, full recompute. A container
+    // image because dbt + duckdb don't fit a zip; the honest name stays.
+    const summariser = new lambda.DockerImageFunction(this, "Summariser", {
       functionName: "todo-summariser",
-      entry: join(root, "platform/data-products/src/lambda.ts"),
-      handler: "summariserHandler",
-      runtime: lambda.Runtime.NODEJS_22_X,
-      memorySize: 256,
-      timeout: Duration.minutes(5),
-      depsLockFilePath: join(root, "package-lock.json"),
+      code: lambda.DockerImageCode.fromImageAsset(
+        join(root, "platform/data-products/transform"),
+      ),
+      memorySize: 1024,
+      timeout: Duration.minutes(10),
       environment: { OBJECT_STORAGE_BUCKET: bucketName },
     });
     new events.Rule(this, "SummariserSchedule", {
@@ -92,6 +92,24 @@ export class PlatformStack extends Stack {
       targets: [new targets.LambdaFunction(summariser)],
     });
     objectStorage.grantReadWrite(summariser);
+
+    // Bronze housekeeping — daily merge of each closed day's JSONL fragments
+    // into one file (dbt can't compact its source files).
+    const compaction = new NodejsFunction(this, "Compaction", {
+      functionName: "todo-compaction",
+      entry: join(root, "platform/data-products/src/lambda.ts"),
+      handler: "compactionHandler",
+      runtime: lambda.Runtime.NODEJS_22_X,
+      memorySize: 256,
+      timeout: Duration.minutes(5),
+      depsLockFilePath: join(root, "package-lock.json"),
+      environment: { OBJECT_STORAGE_BUCKET: bucketName },
+    });
+    new events.Rule(this, "CompactionSchedule", {
+      schedule: events.Schedule.cron({ minute: "30", hour: "2" }),
+      targets: [new targets.LambdaFunction(compaction)],
+    });
+    objectStorage.grantReadWrite(compaction);
 
     // Data products role — the read surface + viz behind a buffered Function
     // URL (no streaming responses here).
@@ -105,11 +123,14 @@ export class PlatformStack extends Stack {
       depsLockFilePath: join(root, "package-lock.json"),
       environment: {
         OBJECT_STORAGE_BUCKET: bucketName,
+        SUMMARISER_FUNCTION: summariser.functionName,
         ...(auth ? { AUTH_ISSUER: auth.issuer, AUTH_AUD: auth.audience } : {}),
       },
     });
     const url = dataProducts.addFunctionUrl({ authType: lambda.FunctionUrlAuthType.NONE });
     objectStorage.grantReadWrite(dataProducts);
+    // POST /run/summarise triggers the transform on demand.
+    summariser.grantInvoke(dataProducts);
 
     this.dataProductsUrl = url.url;
     new CfnOutput(this, "DataProductsUrl", { value: url.url });

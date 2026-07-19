@@ -1,0 +1,39 @@
+version: 2
+
+models:
+  - name: stg_todo_operational
+    description: Typed staging view over the bronze JSONL partitions.
+    columns:
+      - name: event_type
+        tests:
+          - not_null
+          - accepted_values:
+              values: ["todo.created", "todo.updated", "todo.completed", "todo.deleted"]
+      - name: user_id
+        tests: [not_null]
+      - name: channel
+        tests:
+          - not_null
+          - accepted_values:
+              values: ["web", "mobile", "agent", "api"]
+
+  - name: todo_performance
+    description: >
+      Daily counts per event type, channel and traffic kind — the in-DAG mirror
+      of domain/contracts/data/todo-performance.contract.yaml (the contract
+      remains the published gate; datacontract test verifies the landed files).
+    columns:
+      - name: date
+        tests: [not_null]
+      - name: event_type
+        tests:
+          - not_null
+          - accepted_values:
+              values: ["todo.created", "todo.updated", "todo.completed", "todo.deleted"]
+      - name: channel
+        tests:
+          - not_null
+          - accepted_values:
+              values: ["web", "mobile", "agent", "api"]
+      - name: count
+        tests: [not_null]

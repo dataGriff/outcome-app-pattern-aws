@@ -85,6 +85,34 @@ tasks:
     cmds:
       - npx vitest run
 
+  summarise:
+    desc: Run the dbt transform locally against LocalStack — the dev stand-in for the hourly summariser Lambda
+    deps: [localstack:up]
+    dir: platform/data-products/transform
+    env:
+      AWS_ENDPOINT_URL: http://localhost:4566
+      AWS_REGION: eu-west-2
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      DBT_TARGET: local
+    cmds:
+      - python3 -m pip install --quiet "dbt-duckdb~=1.9.0" boto3
+      - python3 handler.py
+
+  test:transform:
+    desc: "The transform gate: seed a fixture bucket, run the real dbt build (models + tests), assert the Parquet matches the contract"
+    deps: [localstack:up]
+    dir: platform/data-products/transform
+    env:
+      AWS_ENDPOINT_URL: http://localhost:4566
+      AWS_REGION: eu-west-2
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      DBT_TARGET: local
+    cmds:
+      - python3 -m pip install --quiet "dbt-duckdb~=1.9.0" boto3
+      - python3 e2e_test.py
+
   test:agent:
     desc: Agent MCP tools over the real streamable-http transport (hermetic)
     dir: experiences/agent
@@ -133,6 +161,7 @@ tasks:
       - task: test:unit
       - task: test:integration
       - task: test:products
+      - task: test:transform
       - task: test:agent
       - task: test:conformance
 

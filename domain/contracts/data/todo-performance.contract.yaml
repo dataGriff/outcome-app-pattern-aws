@@ -17,8 +17,8 @@ info:
 servers:
   aggregate:
     type: s3
-    # Partitioned per day (dt=YYYY-MM-DD/); sealed days are written once, the
-    # open window is recomputed each run.
+    # Partitioned per day (date=YYYY-MM-DD/); the whole product is a full
+    # recompute each run of the dbt transform.
     location: s3://todo-data-hungovercoders/todo-performance/**/*.parquet
     endpointUrl: https://s3.eu-west-2.amazonaws.com
     format: parquet

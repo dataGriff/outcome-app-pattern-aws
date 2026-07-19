@@ -1,21 +1,21 @@
 /** Structural verification of both data products against their contracts —
- * the hermetic pre-deploy layer. The real `datacontract test` runs post-deploy
- * against the S3 bucket in CI.
- *
- * Also covers the system-of-record tiering: date-partitioned raw, per-day
- * curated Parquet, day-sealing with compaction, and the watermark that keeps
- * sealed days from ever being re-read — and the PII bar: the transported todo
- * title must never land in either product.
+ * the hermetic pre-deploy layer. The performance transform itself is dbt
+ * (../transform, gated by `task test:transform`); what this suite owns is the
+ * consumer's landing (and its PII bar: the transported todo title must never
+ * land), the bronze compaction housekeeping, and the read surface.
+ * The real `datacontract test` runs post-deploy against the S3 bucket in CI.
  */
 import { readFileSync } from "node:fs";
 import { CreateBucketCommand, S3Client } from "@aws-sdk/client-s3";
 import type { SQSEvent } from "aws-lambda";
 import type { Hono } from "hono";
+import { parquetWriteBuffer } from "hyparquet-writer";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import { createApp } from "../../src/app";
 import { consume } from "../../src/consumer";
 import type { Env, TodoEvent } from "../../src/env";
+import { compactClosedDays } from "../../src/summariser";
 import { createObjectStorage } from "../../src/storage";
 
 interface ContractModel {
@@ -74,6 +74,21 @@ async function deliver(events: TodoEvent[]): Promise<void> {
   await consume(sqsEvent, env);
 }
 
+/** Land a day of the curated product the way the dbt transform does —
+ * hive-partitioned Parquet with the contract's file schema. */
+async function landPerformanceDay(day: string, rows: [string, string, boolean, number][]) {
+  const buffer = parquetWriteBuffer({
+    columnData: [
+      { name: "date", data: rows.map(() => day), type: "STRING" },
+      { name: "event_type", data: rows.map((r) => r[0]), type: "STRING" },
+      { name: "channel", data: rows.map((r) => r[1]), type: "STRING" },
+      { name: "is_test", data: rows.map((r) => r[2]), type: "BOOLEAN" },
+      { name: "count", data: rows.map((r) => r[3]), type: "INT32" },
+    ],
+  });
+  await env.OBJECT_STORAGE.put(`todo-performance/date=${day}/data_0.parquet`, buffer);
+}
+
 async function keysUnder(prefix: string): Promise<string[]> {
   const keys: string[] = [];
   let cursor: string | undefined;
@@ -83,10 +98,6 @@ async function keysUnder(prefix: string): Promise<string[]> {
     cursor = listed.truncated ? listed.cursor : undefined;
   } while (cursor !== undefined);
   return keys.sort();
-}
-
-async function exists(key: string): Promise<boolean> {
-  return (await env.OBJECT_STORAGE.get(key)) !== null;
 }
 
 beforeEach(async () => {
@@ -136,20 +147,41 @@ describe("todo-operational product", () => {
   });
 });
 
-describe("todo-performance product", () => {
-  it("the summariser writes a per-day Parquet aggregate split by channel and traffic kind", async () => {
-    await deliver([event("todo.created", "2026-07-07T09:00:00.000Z", { channel: "web" })]);
-    await deliver([event("todo.created", "2026-07-07T10:00:00.000Z", { channel: "web" })]); // second fragment, same day
-    await deliver([event("todo.created", "2026-07-07T11:00:00.000Z", { channel: "agent" })]);
-    await deliver([event("todo.completed", "2026-07-08T09:00:00.000Z", { is_test: true })]);
+describe("bronze compaction housekeeping", () => {
+  it("merges a closed day's fragments into one file, losing nothing", async () => {
+    await deliver([event("todo.created", "2026-07-07T09:00:00.000Z")]);
+    await deliver([event("todo.deleted", "2026-07-07T10:00:00.000Z")]);
+    expect(await keysUnder("todo-operational/dt=2026-07-07/")).toHaveLength(2);
 
-    const run = await app.request("http://products/run/summarise", { method: "POST" });
-    expect(run.status).toBe(200);
-    expect(((await run.json()) as { rows: number }).rows).toBe(3);
+    await compactClosedDays(env);
 
-    // Per-day silver Parquet, one file per day.
-    expect(await exists("todo-performance/dt=2026-07-07/part.parquet")).toBe(true);
-    expect(await exists("todo-performance/dt=2026-07-08/part.parquet")).toBe(true);
+    const raw = await keysUnder("todo-operational/dt=2026-07-07/");
+    expect(raw).toEqual(["todo-operational/dt=2026-07-07/part-0000.jsonl"]);
+    const compacted = await (await env.OBJECT_STORAGE.get(raw[0]))!.text();
+    expect(compacted.split("\n").filter((l) => l.trim())).toHaveLength(2); // no data lost
+
+    // Idempotent: a second run leaves the compacted day untouched.
+    await compactClosedDays(env);
+    expect(await keysUnder("todo-operational/dt=2026-07-07/")).toEqual(raw);
+  });
+
+  it("leaves open days' fragments alone", async () => {
+    await deliver([event("todo.created", `${today}T09:00:00.000Z`)]);
+    await deliver([event("todo.completed", `${today}T10:00:00.000Z`)]);
+
+    await compactClosedDays(env);
+
+    expect(await keysUnder(`todo-operational/dt=${today}/`)).toHaveLength(2);
+  });
+});
+
+describe("products read surface", () => {
+  it("serves the performance product back matching the contract, across days", async () => {
+    await landPerformanceDay("2026-07-07", [
+      ["todo.created", "web", false, 2],
+      ["todo.created", "agent", false, 1],
+    ]);
+    await landPerformanceDay("2026-07-08", [["todo.completed", "api", true, 1]]);
 
     const resp = await app.request("http://products/products/todo-performance");
     expect(resp.status).toBe(200);
@@ -164,66 +196,15 @@ describe("todo-performance product", () => {
       expect(row.date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
       expect(Number.isInteger(row.count)).toBe(true);
     }
-    // Same event type, different channels → separate rows.
     const created7web = rows.find(
       (r) => r.date === "2026-07-07" && r.event_type === "todo.created" && r.channel === "web",
     );
     expect(created7web?.count).toBe(2);
     expect(created7web?.is_test).toBe(false); // boolean survives the Parquet round-trip
-    const created7agent = rows.find(
-      (r) => r.date === "2026-07-07" && r.event_type === "todo.created" && r.channel === "agent",
-    );
-    expect(created7agent?.count).toBe(1);
     const completed8 = rows.find((r) => r.date === "2026-07-08");
     expect(completed8?.is_test).toBe(true);
   });
 
-  it("sealing a closed day compacts its raw fragments to one file and sets the watermark", async () => {
-    await deliver([event("todo.created", "2026-07-07T09:00:00.000Z")]);
-    await deliver([event("todo.deleted", "2026-07-07T10:00:00.000Z")]);
-    expect(await keysUnder("todo-operational/dt=2026-07-07/")).toHaveLength(2);
-
-    await app.request("http://products/run/summarise", { method: "POST" });
-
-    const raw = await keysUnder("todo-operational/dt=2026-07-07/");
-    expect(raw).toEqual(["todo-operational/dt=2026-07-07/part-0000.jsonl"]);
-    const compacted = await (await env.OBJECT_STORAGE.get(raw[0]))!.text();
-    expect(compacted.split("\n").filter((l) => l.trim())).toHaveLength(2); // no data lost
-
-    const watermark = JSON.parse(
-      await (await env.OBJECT_STORAGE.get("_state/summariser.json"))!.text(),
-    );
-    expect(watermark).toEqual({ sealedThrough: "2026-07-07" });
-  });
-
-  it("does not re-read a sealed day on the next run (incremental)", async () => {
-    await deliver([event("todo.created", "2026-07-07T09:00:00.000Z")]);
-    await app.request("http://products/run/summarise", { method: "POST" });
-    expect(await exists("todo-performance/dt=2026-07-07/part.parquet")).toBe(true);
-
-    // Delete the sealed day's curated output, then run again: because the day is
-    // at/under the watermark it is skipped, so the Parquet is NOT regenerated.
-    await env.OBJECT_STORAGE.delete(["todo-performance/dt=2026-07-07/part.parquet"]);
-    const run = await app.request("http://products/run/summarise", { method: "POST" });
-    expect(((await run.json()) as { rows: number }).rows).toBe(0);
-    expect(await exists("todo-performance/dt=2026-07-07/part.parquet")).toBe(false);
-  });
-
-  it("keeps today's partition open — recomputed, not compacted, not watermarked", async () => {
-    await deliver([event("todo.created", `${today}T09:00:00.000Z`)]);
-    await deliver([event("todo.completed", `${today}T10:00:00.000Z`)]);
-
-    await app.request("http://products/run/summarise", { method: "POST" });
-
-    expect(await exists(`todo-performance/dt=${today}/part.parquet`)).toBe(true);
-    // Two fragments remain uncompacted (day still open).
-    expect(await keysUnder(`todo-operational/dt=${today}/`)).toHaveLength(2);
-    // Nothing sealed.
-    expect(await exists("_state/summariser.json")).toBe(false);
-  });
-});
-
-describe("products read surface", () => {
   it("serves the recent operational window, most recent first", async () => {
     await deliver([
       event("todo.created", `${today}T10:00:00.000Z`),
@@ -238,6 +219,11 @@ describe("products read surface", () => {
     const resp = await app.request("http://products/products/todo-performance");
     expect(resp.status).toBe(200);
     expect(await resp.json()).toEqual([]);
+  });
+
+  it("501s the summarise trigger when the summariser Lambda is not wired", async () => {
+    const resp = await app.request("http://products/run/summarise", { method: "POST" });
+    expect(resp.status).toBe(501);
   });
 
   it("serves the visualisation page at the root", async () => {

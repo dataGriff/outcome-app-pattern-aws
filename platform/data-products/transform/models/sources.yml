@@ -1,0 +1,23 @@
+version: 2
+
+sources:
+  - name: raw
+    description: The bronze layer — the immutable operational event log the streaming consumer lands.
+    tables:
+      - name: todo_operational
+        description: >
+          One JSON line per todo mutation event, date-partitioned (dt=YYYY-MM-DD/),
+          already PII-free: the consumer strips the title before landing, so no
+          user content ever enters this DAG.
+        meta:
+          external_location: >-
+            read_json_auto('s3://{{ env_var("OBJECT_STORAGE_BUCKET", "todo-data") }}/todo-operational/dt=*/*.jsonl', hive_partitioning = 1)
+        columns:
+          - name: event_type
+          - name: todo_id
+          - name: user_id
+          - name: timestamp
+          - name: channel
+          - name: is_test
+          - name: dt
+            description: Partition date, parsed from the object path.
